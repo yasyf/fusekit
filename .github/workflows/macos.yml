@@ -1,0 +1,194 @@
+name: macOS
+
+on:
+  schedule:
+    - cron: "17 10 * * 1"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      run:
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'macos' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if head_tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
+            runs="$(gh api "repos/$REPO/actions/workflows/macos.yml/runs?status=success&per_page=50" --jq '.workflow_runs[] | [.id, .head_sha, (.head_branch // "-"), .event] | @tsv')"; then
+            while IFS=$'\t' read -r run_id head_sha head_branch event; do
+              [ -n "$run_id" ] || continue
+              run_tree="$(gh api "repos/$REPO/git/commits/$head_sha" --jq .tree.sha)" || continue
+              if [ "$run_tree" = "$head_tree" ]; then
+                passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '[.jobs[] | select(.name != "gate")] | length >= 6 and all(.conclusion == "success")')" || continue
+                if [ "$passed" = "true" ]; then
+                  echo "$SHA matches tree $head_tree of passing macOS run $run_id; skipping"
+                  run=false
+                  break
+                fi
+                continue
+              fi
+              if [ "$head_branch" = "main" ] && [ "$event" != "pull_request" ]; then
+                passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '[.jobs[] | select(.name != "gate")] | length >= 6 and all(.conclusion == "success")')" || continue
+                [ "$passed" = "true" ] || continue
+                if files="$(gh api "repos/$REPO/compare/$head_sha...$SHA" --jq 'if .status != "ahead" or (.files | length) >= 300 then error("cannot skip") else .files[] | .filename, (.previous_filename // empty) end')" &&
+                  [ -n "$files" ]; then
+                  run=false
+                  while IFS= read -r file; do
+                    case "$file" in
+                      AGENTS.md | CLAUDE.md | README.md | */AGENTS.md | */CLAUDE.md | .claude/* | docs/* | great-docs.yml | \
+                        .github/workflows/guides.yml | .github/workflows/docs.yml | .github/workflows/cc-notes.yml) ;;
+                      *) run=true; echo "$file changed since $head_sha; running the macOS legs"; break ;;
+                    esac
+                  done <<<"$files"
+                fi
+                break
+              fi
+            done <<<"$runs"
+          fi
+          [ "$run" = true ] || echo "$SHA needs no weekly macOS run; skipping"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test (shard ${{ matrix.shard }})
+    needs: gate
+    if: >-
+      ${{ !cancelled() && (inputs.run == true
+      || needs.gate.outputs.run == 'true'
+      || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos')
+      && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test (race, via the process-cap harness)
+        shell: bash
+        env:
+          TEST_SHARD_TIMEOUT: 900s
+        run: |
+          set -euo pipefail
+          packages=()
+          while IFS= read -r package; do
+            packages+=("$package")
+          done < <(./scripts/ci-packages.sh macos-tested)
+          ./scripts/test-race-shard.sh "${{ matrix.shard }}" 4 "${packages[@]}"
+
+  fuse-macos:
+    needs: gate
+    if: >-
+      ${{ !cancelled() && (inputs.run == true
+      || needs.gate.outputs.run == 'true'
+      || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos')
+      && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install fuse-t (build-time headers + dylib)
+        run: brew install macos-fuse-t/cask/fuse-t
+
+      - name: go vet (fuse)
+        run: CGO_ENABLED=1 go vet -tags fuse ./...
+
+      - name: Build smoke (fuse)
+        run: CGO_ENABLED=1 go build -tags fuse ./...
+
+      - name: Test (fuse callbacks)
+        shell: bash
+        run: |
+          packages=()
+          while IFS= read -r package; do
+            packages+=("$package")
+          done < <(
+            git grep -l '^//go:build .*fuse' -- '*_test.go' |
+              while IFS= read -r file; do dirname "$file"; done |
+              sort -u |
+              sed 's#^#./#'
+          )
+          (( ${#packages[@]} > 0 ))
+          CGO_ENABLED=1 ./scripts/test.sh -tags fuse -count=1 "${packages[@]}"
+
+  swift:
+    needs: gate
+    if: >-
+      ${{ !cancelled() && (inputs.run == true
+      || needs.gate.outputs.run == 'true'
+      || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos')
+      && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install lint tools missing from the image
+        run: |
+          command -v swiftformat >/dev/null || brew install swiftformat
+          command -v swiftlint >/dev/null || brew install swiftlint
+
+      - name: Generated schema drift
+        run: |
+          go run ./catalogproto/gen -check
+          go run ./catalogworker/gen -check
+          go run ./mountproto/gen -check
+          go run ./sourcedriverproto/gen -check
+          go run ./transportproto/gen -check
+
+      - name: Format (lint mode)
+        run: swiftformat --lint .
+
+      - name: Lint
+        run: swiftlint --quiet
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test

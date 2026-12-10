@@ -22,6 +22,8 @@ jobs:
   verify-main-gates:
     needs: verify-tag-on-main
     runs-on: ubuntu-latest
+    outputs:
+      macos_needed: ${{ steps.macos-gate.outputs.needed }}
     steps:
       - name: Require successful CI and guide checks for the tagged commit
         env:
@@ -49,8 +51,42 @@ jobs:
           require_workflow CI
           require_workflow Guides
 
+      - name: Check whether macOS suite already passed at this tree
+        id: macos-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          needed=true
+          if tag_tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
+            runs="$(gh api "repos/$REPO/actions/workflows/macos.yml/runs?status=success&per_page=50" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')"; then
+            while read -r run_id head_sha; do
+              [ -n "$run_id" ] || continue
+              run_tree="$(gh api "repos/$REPO/git/commits/$head_sha" --jq .tree.sha)" || continue
+              [ "$run_tree" = "$tag_tree" ] || continue
+              passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '[.jobs[] | select(.name != "gate")] | length >= 6 and all(.conclusion == "success")')" || continue
+              if [ "$passed" = "true" ]; then
+                echo "macos.yml run $run_id already passed at tree $tag_tree; skipping macOS legs"
+                needed=false
+                break
+              fi
+            done <<<"$runs"
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: verify-main-gates
+    if: ${{ !cancelled() && needs.verify-main-gates.result == 'success' && needs.verify-main-gates.outputs.macos_needed != 'false' }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      run: true
+
   release:
-    needs: [verify-tag-on-main, verify-main-gates]
+    needs: [verify-tag-on-main, verify-main-gates, macos]
+    if: ${{ !cancelled() && needs.verify-tag-on-main.result == 'success' && needs.verify-main-gates.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
