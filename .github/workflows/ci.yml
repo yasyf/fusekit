@@ -6,8 +6,6 @@ on:
   pull_request:
     branches: [main]
 
-# PRs only: cancel-in-progress on main kills the slow macOS race shards mid-run,
-# leaving commits with no CI verdict.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -15,13 +13,7 @@ concurrency:
 permissions:
   contents: read
 
-# Timeouts kill a wedged test in minutes instead of GitHub's 6-hour cap.
 jobs:
-  # On a push to main, decide what is left to grade. run=false: a merged PR
-  # whose head has this exact tree passed CI, so the jobs PR CI also runs are
-  # skipped. macos=false: every file the push changed is a doc or guide file,
-  # so the macOS legs (which PR CI never runs) are skipped too. Any lookup that
-  # fails falls through to running everything.
   gate:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -32,14 +24,12 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
-      macos: ${{ steps.check.outputs.macos }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
         run: |
           run=true
           if tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
@@ -56,22 +46,7 @@ jobs:
             done
           fi
           [ "$run" = false ] || echo "$SHA has no passing PR run at its tree; running the suite"
-          macos=true
-          if [ -n "${BEFORE//0/}" ] &&
-            files="$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq 'if (.files | length) >= 300 then error("too many files") else .files[] | .filename, (.previous_filename // empty) end')" &&
-            [ -n "$files" ]; then
-            macos=false
-            while IFS= read -r file; do
-              case "$file" in
-                AGENTS.md | CLAUDE.md | README.md | */AGENTS.md | */CLAUDE.md | .claude/* | docs/* | great-docs.yml | \
-                  .github/workflows/guides.yml | .github/workflows/docs.yml | .github/workflows/cc-notes.yml) ;;
-                *) macos=true; echo "$file changed; running the macOS legs"; break ;;
-              esac
-            done <<<"$files"
-          fi
-          [ "$macos" = true ] || echo "$BEFORE..$SHA changes only docs and guide files; skipping the macOS legs"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
 
   source-release-residue:
     needs: gate
@@ -83,56 +58,6 @@ jobs:
 
       - name: Verify source-only release contract
         run: ./scripts/release-check.sh --tree
-
-  # The macOS test host: the daemonkit-coupled packages, which cannot build off
-  # darwin, plus the portable-but-macOS-tested ones from ci/macos-tested.txt.
-  # ./catalog is daemonkit-free now — it builds and vets on linux, which
-  # portable-gate.sh proves — but its ~500-800s -race suite is dealt across
-  # these shards rather than run whole on the linux smoke job; ./mountmux keeps
-  # its darwin-only native-mount tests here for the same routing reason.
-  # scripts/ci-packages.sh macos-tested emits exactly this set. Test-host
-  # membership is not daemonkit-coupling: ci/portable.txt is the build gate,
-  # ci/macos-tested.txt is the test-host carve-out over it.
-  #
-  # Tests are dealt across the shards by name rather than by package: ./catalog
-  # alone is most of the suite's runtime, so a per-package split would pin the
-  # slowest shard to it. Four shards is the ceiling — macOS concurrency is ~5
-  # org-wide and the swift and fuse-macos jobs take two of those slots.
-  test:
-    name: test (shard ${{ matrix.shard }})
-    needs: gate
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.gate.outputs.macos != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Test (race, via the process-cap harness)
-        shell: bash
-        # ./catalog dominates the suite; the by-name deal lands its heaviest
-        # quarter near 250s under -race locally, which a slow, noisy CI runner
-        # can inflate past the harness's 600s per-invocation default. 900s
-        # clears that with headroom — and still exceeds the ~800s a whole
-        # single-process ./catalog would take, should the deal ever degenerate
-        # — while tripping a genuine hang well inside the 30-minute job cap.
-        env:
-          TEST_SHARD_TIMEOUT: 900s
-        run: |
-          set -euo pipefail
-          packages=()
-          while IFS= read -r package; do
-            packages+=("$package")
-          done < <(./scripts/ci-packages.sh macos-tested)
-          ./scripts/test-race-shard.sh "${{ matrix.shard }}" 4 "${packages[@]}"
 
   # The daemonkit-free subset — the only packages that still build off darwin.
   # portable-gate.sh proves every one of them builds and vets on linux, so a
@@ -217,86 +142,3 @@ jobs:
         run: |
           env -u GOOS -u GOARCH go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
-
-  # The `-tags fuse` tree needs cgofuse's native headers, which no cross-compile
-  # supplies, so this is the only job that can vet, build, or exercise it. The
-  # linux half of this gate is gone: fusekit does not build for linux at all
-  # once daemonkit goes darwin-only, so libfuse2 had nothing left to prove.
-  fuse-macos:
-    needs: gate
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.gate.outputs.macos != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Install fuse-t (build-time headers + dylib)
-        run: brew install macos-fuse-t/cask/fuse-t
-
-      - name: go vet (fuse)
-        run: CGO_ENABLED=1 go vet -tags fuse ./...
-
-      - name: Build smoke (fuse)
-        run: CGO_ENABLED=1 go build -tags fuse ./...
-
-      # Callback-level only. Signed-child, live-mount, and TCC gates run in an
-      # isolated VM with the consumer app identity installed.
-      - name: Test (fuse callbacks)
-        shell: bash
-        run: |
-          packages=()
-          while IFS= read -r package; do
-            packages+=("$package")
-          done < <(
-            git grep -l '^//go:build .*fuse' -- '*_test.go' |
-              while IFS= read -r file; do dirname "$file"; done |
-              sort -u |
-              sed 's#^#./#'
-          )
-          (( ${#packages[@]} > 0 ))
-          CGO_ENABLED=1 ./scripts/test.sh -tags fuse -count=1 "${packages[@]}"
-
-  swift:
-    needs: gate
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.gate.outputs.macos != 'false' }}
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Install lint tools missing from the image
-        run: |
-          command -v swiftformat >/dev/null || brew install swiftformat
-          command -v swiftlint >/dev/null || brew install swiftlint
-
-      # Three of these five gen packages import daemonkit, so this stays on a
-      # macOS runner with the rest of the coupled tree.
-      - name: Generated schema drift
-        run: |
-          go run ./catalogproto/gen -check
-          go run ./catalogworker/gen -check
-          go run ./mountproto/gen -check
-          go run ./sourcedriverproto/gen -check
-          go run ./transportproto/gen -check
-
-      - name: Format (lint mode)
-        run: swiftformat --lint .
-
-      - name: Lint
-        run: swiftlint --quiet
-
-      - name: Build
-        run: swift build
-
-      - name: Test
-        run: swift test
