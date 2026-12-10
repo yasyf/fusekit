@@ -111,6 +111,9 @@ jobs:
         if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
 
+      # TODO: add golangci-lint here. It reports 41 pre-existing issues (31 unused,
+      # 7 errcheck, 3 staticcheck) that the prek hook never surfaces, because that
+      # hook only ever sees a commit's changed files.
       - name: Vet (darwin)
         if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         env:
