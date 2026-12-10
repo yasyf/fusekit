@@ -5,6 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - "README.md"
+      - "**/AGENTS.md"
+      - "**/CLAUDE.md"
+      - ".claude/**"
+      - "docs/**"
+      - "great-docs.yml"
+      - ".github/workflows/guides.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/cc-notes.yml"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -30,6 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           run=true
           if tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
@@ -45,7 +58,19 @@ jobs:
               fi
             done
           fi
-          [ "$run" = false ] || echo "$SHA has no passing PR run at its tree; running the suite"
+          if [ "$run" = true ] && [ -n "${BEFORE//0/}" ] &&
+            files="$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq 'if (.files | length) >= 300 then error("too many files") else .files[] | .filename, (.previous_filename // empty) end')" &&
+            [ -n "$files" ]; then
+            run=false
+            while IFS= read -r file; do
+              case "$file" in
+                AGENTS.md | CLAUDE.md | README.md | */AGENTS.md | */CLAUDE.md | .claude/* | docs/* | great-docs.yml | \
+                  .github/workflows/guides.yml | .github/workflows/docs.yml | .github/workflows/cc-notes.yml) ;;
+                *) run=true; echo "$file changed; running the suite"; break ;;
+              esac
+            done <<<"$files"
+            [ "$run" = true ] || echo "$BEFORE..$SHA changes only docs and guide files; skipping the suite"
+          fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
   portable:
